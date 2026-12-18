@@ -107,3 +107,28 @@ def test_run_screening_refuses_with_a_message_not_a_type_error(broken_subsidy_re
     assert msg.startswith("nmtc-screener cannot use the installed nmtc-calc ")
     assert "SubsidyResult.blended_qlici_coupon" in msg
     assert "SubsidyResult.refused is Optional" in msg
+
+
+def test_cli_prints_the_contract_message_and_exits_nonzero_without_traceback(
+    broken_subsidy_result,
+):
+    from click.testing import CliRunner
+
+    from nmtc_screener.cli import main
+
+    flags = [
+        "--project-name", _ARGS["project_name"],
+        "--location", _ARGS["location"],
+        "--total-cost", str(_ARGS["total_project_cost"]),
+        "--project-type", _ARGS["project_type"],
+        "--annual-revenue", str(_ARGS["annual_revenue"]),
+        "--lic-status", _ARGS["lic_status"],
+    ]
+    # catch_exceptions=False: an uncaught NmtcCalcContractError fails this test
+    # with its traceback, which is the behaviour being ruled out.
+    result = CliRunner().invoke(main, flags, catch_exceptions=False)
+    assert result.exit_code == 2, result.output
+    assert "nmtc-screener cannot use the installed nmtc-calc " in result.output
+    assert "SubsidyResult.blended_qlici_coupon" in result.output
+    assert "Traceback" not in result.output
+    assert "QUALIFICATION ASSESSMENT" not in result.output  # no partial report

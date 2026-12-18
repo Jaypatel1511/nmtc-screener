@@ -19,6 +19,8 @@
   The screener supplies neither, so its report and summary print the reason
   from `SubsidyResult.refused` (e.g. `REFUSED: b_loan_forgiveness_rate not
   supplied (it has no default)`).
+- The CLI catches `NmtcCalcContractError`, prints its message to stderr and
+  exits 2, with no traceback and no partial report.
 - The summary no longer says the B loan "is typically forgiven" (nmtc-calc
   0.3.0 withdrew that claim and quotes the IRS ATG's bona-fide-debt passage), and
   no longer calls the blended QLICI coupon an "effective cost of capital … well
@@ -31,6 +33,10 @@
 - **`nmtc-calc>=0.3.0`** (was `>=0.1.0`): the code now reads five fields that
   exist only from 0.3.0 (`blended_qlici_coupon`, `interest_savings_to_unwind`,
   `leverage_loan_to_equity_ratio`, `refused`, `allowance_years`). No upper cap.
+- README: removed the unsourced "net subsidy of 15–25% of total project cost"
+  and the claim that the report includes a net subsidy; the 7-year period is
+  cited to §45D(g)(1), as nmtc-calc states it, not "fixed per Section 45D". The
+  sample output is the CLI's own output, regenerated, not edited by hand.
 
 ### Added
 - `nmtc_screener._contract`: the nmtc-calc fields this package reads, and which
@@ -45,9 +51,12 @@
   Publishing (environment `pypi`). SHA-pinned, node24 actions.
 - `MANIFEST.in` so the sdist ships its tests, LICENSE and this file.
 
-### Known, not fixed here
-- `examples/nmtc_feasibility_demo.ipynb` is an nmtc-calc 0.2.x demo; it passes
-  `compliance_years`, which nmtc-calc 0.3.0 removed, and fails on its first deal.
+### Removed
+- `examples/nmtc_feasibility_demo.ipynb`. It was an nmtc-calc 0.2.x demo: it
+  passed `compliance_years`, which nmtc-calc 0.3.0 removed, so it crashed on its
+  first deal, and it taught what this release withdraws: a net subsidy computed
+  without a forgiveness rate, and the blended coupon as an "effective cost of
+  capital to the borrower".
 
 ## [0.1.0] — 2026-04-29
 
