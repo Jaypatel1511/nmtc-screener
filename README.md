@@ -9,7 +9,7 @@ The New Markets Tax Credit (NMTC) Program incentivizes private investment in low
 ## Installation
 
 ```bash
-pip install nmtc-calc        # core calculation engine
+pip install "nmtc-calc>=0.3.0"   # core calculation engine (installed for you)
 pip install nmtc-screener    # this tool
 ```
 
@@ -96,16 +96,21 @@ Project: Detroit Health Clinic  |  Location: Detroit, MI
    CDE Fee                        $0.26MM        2.1%
 
 ──────────────────────── NET SUBSIDY ANALYSIS ──────────────────────
- Net Subsidy (est. B Loan forgiven)       $3.06MM
- Net Subsidy as % of Project Cost           25.5%
- Effective Cost of Capital (blended)        0.27%
- Est. Interest Savings over 7 Years        $1.15MM
+ Net Subsidy at Unwind                  REFUSED: b_loan_forgiveness_rate not supplied (it has no default)
+ Net Subsidy as % of Project Cost       REFUSED: b_loan_forgiveness_rate not supplied (it has no default)
+ Blended QLICI Coupon (not a cost of capital)                                                    0.35%
+ Interest Savings to Unwind             REFUSED: qalicb_alternative_borrowing_rate not supplied
 
 ────────────────────── PLAIN-ENGLISH SUMMARY ───────────────────────
   Detroit Health Clinic is a Healthcare / Medical project in Detroit, MI
   with a total cost of $12.0MM. This project has a HIGH likelihood of
   qualifying for NMTC financing (screening score: 95/100)...
 ```
+
+A `REFUSED:` row is not zero. Since nmtc-calc 0.3.0, B-loan forgiveness and the
+QALICB's alternative borrowing rate are inputs with no default: forgiveness is a
+negotiated exit term, not a given. The screener supplies neither, so it prints
+nmtc-calc's reason in place of the figure rather than assuming one.
 
 ## How It Works
 

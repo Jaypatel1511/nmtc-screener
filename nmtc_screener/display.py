@@ -4,7 +4,7 @@ from rich.table import Table
 from rich import box
 from rich.text import Text
 
-from nmtc_screener.screener import ScreeningResult, PROJECT_TYPES
+from nmtc_screener.screener import ScreeningResult, PROJECT_TYPES, refused_reason
 
 console = Console()
 
@@ -82,7 +82,7 @@ def print_capital_stack(result: ScreeningResult) -> None:
     table.add_row("  B Loan (Subordinate)", f"${tx.qlici_b_loan / 1e6:.2f}MM", pct(tx.qlici_b_loan))
     table.add_row("  CDE Fee", f"${tx.cde_fee / 1e6:.2f}MM", pct(tx.cde_fee))
     table.add_row("", "", "")
-    table.add_row("Leverage Ratio", f"{tx.leverage_ratio:.2f}x", "")
+    table.add_row("Leverage Loan / Equity", f"{tx.leverage_loan_to_equity_ratio:.2f}x", "")
     table.add_row("NMTC Coverage", f"{tx.nmtc_coverage * 100:.1f}%", "")
 
     console.print(table)
@@ -96,11 +96,21 @@ def print_subsidy(result: ScreeningResult) -> None:
     table.add_column("Item", style="dim", min_width=35)
     table.add_column("Value", justify="right", min_width=14)
 
-    table.add_row("Net Subsidy (est. B Loan forgiven)", f"[bold green]${sub.net_subsidy / 1e6:.2f}MM[/bold green]")
-    table.add_row("Net Subsidy as % of Project Cost", f"[bold green]{sub.net_subsidy_pct * 100:.1f}%[/bold green]")
+    # None is nmtc-calc's refusal (a required input was not supplied), never 0:
+    # print its reason in the row rather than a number or an empty cell.
+    def money_or_refused(field: str) -> str:
+        v = getattr(sub, field)
+        return f"[bold green]${v / 1e6:.2f}MM[/bold green]" if v is not None else refused_reason(sub, field)
+
+    def pct_or_refused(field: str) -> str:
+        v = getattr(sub, field)
+        return f"[bold green]{v * 100:.1f}%[/bold green]" if v is not None else refused_reason(sub, field)
+
+    table.add_row("Net Subsidy at Unwind", money_or_refused("net_subsidy"))
+    table.add_row("Net Subsidy as % of Project Cost", pct_or_refused("net_subsidy_pct"))
     table.add_row("", "")
-    table.add_row("Effective Cost of Capital (blended)", f"{sub.effective_cost_of_capital * 100:.2f}%")
-    table.add_row("Est. Interest Savings over 7 Years", f"${sub.interest_savings_7yr / 1e6:.2f}MM")
+    table.add_row("Blended QLICI Coupon (not a cost of capital)", f"{sub.blended_qlici_coupon * 100:.2f}%")
+    table.add_row("Interest Savings to Unwind", money_or_refused("interest_savings_to_unwind"))
 
     console.print(table)
 
@@ -115,12 +125,14 @@ def print_credit_schedule(result: ScreeningResult) -> None:
     table.add_column("Annual Credit", justify="right", min_width=16)
     table.add_column("Cumulative", justify="right", min_width=16)
 
-    for i, (annual, cumulative) in enumerate(
-        zip(cr.annual_credits, cr.cumulative_credits), 1
+    # Credits fall on the seven statutory allowance dates t=0 (the QEI date)
+    # through t=6, 26 U.S.C. 45D(a)(3); the rate is the credit over the QEI.
+    for t, annual, cumulative in zip(
+        cr.allowance_years, cr.annual_credits, cr.cumulative_credits
     ):
-        rate = "5%" if i <= 3 else "6%"
+        rate = f"{annual / result.estimated_allocation * 100:.0f}%"
         table.add_row(
-            f"Y{i}", rate,
+            f"t={t}", rate,
             f"${annual:,.0f}",
             f"${cumulative:,.0f}",
         )
