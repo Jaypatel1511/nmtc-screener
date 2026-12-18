@@ -1,6 +1,7 @@
 import sys
 import click
 
+from nmtc_screener._contract import NmtcCalcContractError
 from nmtc_screener.screener import run_screening, PROJECT_TYPES
 from nmtc_screener.display import console, print_banner, print_full_report
 
@@ -92,6 +93,11 @@ def main(project_name, location, total_cost, project_type, annual_revenue, lic_s
             annual_revenue=annual_revenue,
             lic_status=lic_status,
         )
+    except NmtcCalcContractError as exc:
+        # The installed nmtc-calc lacks a field this package reads, or made one
+        # Optional that it does arithmetic on. Say which, with no traceback.
+        click.echo(str(exc), err=True)
+        sys.exit(2)
     except ValueError as exc:
         console.print(f"[red]Analysis error:[/red] {exc}")
         sys.exit(1)

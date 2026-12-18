@@ -1,0 +1,282 @@
+name: Release
+
+# Release / publish pipeline. Triggered ONLY by pushing a version tag (v*).
+#   verify-version -> build -> test-wheel  -> twine-check -> publish
+#                           \-> test-sdist -/
+#
+# Publishing is OIDC Trusted Publisher only (no API token). The PyPI Trusted
+# Publisher for nmtc-screener must be registered against workflow file
+# `release.yml` and environment `pypi`: the filename of THIS file and the
+# `environment:` key on the publish job are both load-bearing.
+#
+# Never publish from a local working tree. Every artifact that reaches PyPI is
+# built here, from the tagged commit.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  # 1. Drift guard: pyproject.toml and nmtc_screener/__init__.py both carry the
+  #    version; both must equal the tag. Parsed with tomllib and ast, not run.
+  verify-version:
+    name: Verify tag matches both version sources
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Compare tag to pyproject.toml and __init__.py
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast, os, pathlib, sys, tomllib
+
+          tag = os.environ["TAG"]
+          expected = tag[1:] if tag.startswith("v") else tag
+
+          with open("pyproject.toml", "rb") as fh:
+              from_pyproject = tomllib.load(fh)["project"]["version"]
+
+          def from_dunder(path):
+              tree = ast.parse(pathlib.Path(path).read_text())
+              for node in tree.body:
+                  if isinstance(node, ast.Assign):
+                      for target in node.targets:
+                          if isinstance(target, ast.Name) and target.id == "__version__":
+                              if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                                  sys.exit(f"::error::{path}: __version__ is not a string literal")
+                              return node.value.value
+              sys.exit(f"::error::{path}: no top-level __version__ assignment found")
+
+          found = {
+              "pyproject.toml": from_pyproject,
+              "nmtc_screener/__init__.py": from_dunder("nmtc_screener/__init__.py"),
+          }
+          print(f"{'git tag':<28}: {tag}")
+          for source, version in found.items():
+              print(f"{source:<28}: {version}")
+          bad = {s: v for s, v in found.items() if v != expected}
+          if bad:
+              for s, v in bad.items():
+                  print(f"::error::{s} declares '{v}', expected '{expected}' (from tag '{tag}')")
+              sys.exit(1)
+          print(f"Version guard passed: both sources agree at {expected}")
+          PY
+
+  # 2. Build wheel + sdist once; every job below consumes this artifact.
+  build:
+    name: Build wheel and sdist
+    needs: [verify-version]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Build distributions
+        run: |
+          set -euo pipefail
+          python -m pip install build
+          python -m build
+          ls -l dist/
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # 3. Install the built WHEEL into a fresh venv on every supported Python and
+  #    run the suite against it, from a directory that has no ./nmtc_screener.
+  test-wheel:
+    name: test wheel (py${{ matrix.python-version }})
+    needs: [build]
+    # Pinned: no Python 3.9 build exists for ubuntu-26.04.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Checkout (for the tests/ directory only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download dist artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist/
+
+      - name: Install the wheel into a fresh venv and test it
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/wheel-venv"
+          VPY="${RUNNER_TEMP}/wheel-venv/bin/python"
+          "${VPY}" -m pip install --upgrade pip
+          "${VPY}" -m pip install "$(ls dist/*.whl)" pytest
+
+          # Run outside the checkout: `python -c` puts the cwd on sys.path, so
+          # from the repo root `import nmtc_screener` would load the SOURCE tree.
+          TESTDIR="${RUNNER_TEMP}/wheel-tests"
+          mkdir -p "${TESTDIR}"
+          cp -R tests "${TESTDIR}/tests"
+          cd "${TESTDIR}"
+
+          ORIGIN="$("${VPY}" -c 'import nmtc_screener; print(nmtc_screener.__file__)')"
+          echo "import resolved to    : ${ORIGIN}"
+          case "${ORIGIN}" in
+            *"/site-packages/"*) ;;
+            *) echo "::error::import nmtc_screener resolved to '${ORIGIN}', not the installed wheel"; exit 1 ;;
+          esac
+
+          INSTALLED="$("${VPY}" -c 'import nmtc_screener; print(nmtc_screener.__version__)')"
+          EXPECTED="${GITHUB_REF_NAME#v}"
+          echo "installed __version__ : ${INSTALLED}"
+          echo "expected (from tag)   : ${EXPECTED}"
+          if [ "${INSTALLED}" != "${EXPECTED}" ]; then
+            echo "::error::Installed wheel reports '${INSTALLED}', expected '${EXPECTED}'"
+            exit 1
+          fi
+          "${VPY}" -m pip show nmtc-calc | sed -n '1,2p'
+
+          "${VPY}" -m pytest tests --import-mode=importlib
+
+  # 4. Install the built SDIST and run the suite that shipped inside it. No
+  #    checkout here: nothing in this job may come from the repository.
+  test-sdist:
+    name: test sdist (py${{ matrix.python-version }})
+    needs: [build]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download dist artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist/
+
+      - name: Unpack the sdist, install it, and run its own suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDIST="$(ls dist/*.tar.gz)"
+          WORK="${RUNNER_TEMP}/sdist-work"
+          mkdir -p "${WORK}"
+          tar xzf "${SDIST}" -C "${WORK}"
+          SRC="$(find "${WORK}" -maxdepth 1 -mindepth 1 -type d)"
+          tar tzf "${SDIST}"
+
+          for required in tests/__init__.py tests/test_contract.py CHANGELOG.md LICENSE; do
+            if [ ! -f "${SRC}/${required}" ]; then
+              echo "::error::sdist is missing ${required}; check MANIFEST.in"
+              exit 1
+            fi
+          done
+
+          python -m venv "${RUNNER_TEMP}/sdist-venv"
+          VPY="${RUNNER_TEMP}/sdist-venv/bin/python"
+          "${VPY}" -m pip install --upgrade pip
+          "${VPY}" -m pip install "${SDIST}" pytest
+
+          TESTDIR="${RUNNER_TEMP}/sdist-tests"
+          mkdir -p "${TESTDIR}"
+          cp -R "${SRC}/tests" "${TESTDIR}/tests"
+          cd "${TESTDIR}"
+
+          ORIGIN="$("${VPY}" -c 'import nmtc_screener; print(nmtc_screener.__file__)')"
+          case "${ORIGIN}" in
+            *"/site-packages/"*) ;;
+            *) echo "::error::import nmtc_screener resolved to '${ORIGIN}', not the installed sdist"; exit 1 ;;
+          esac
+
+          INSTALLED="$("${VPY}" -c 'import nmtc_screener; print(nmtc_screener.__version__)')"
+          if [ "${INSTALLED}" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::Installed sdist reports '${INSTALLED}', expected '${GITHUB_REF_NAME#v}'"
+            exit 1
+          fi
+
+          "${VPY}" -m pytest tests --import-mode=importlib
+
+          SHIPPED="$(tar tzf "${SDIST}" | grep -c '/tests/test_.*\.py$' || true)"
+          echo "test modules in sdist: ${SHIPPED}"
+          if [ "${SHIPPED}" -lt 4 ]; then
+            echo "::error::sdist ships only ${SHIPPED} test modules; expected at least 4"
+            exit 1
+          fi
+
+  # 5. Metadata gate on both artifacts.
+  twine-check:
+    name: twine check (sdist + wheel)
+    needs: [test-wheel, test-sdist]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Download dist artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist/
+
+      - name: twine check --strict
+        run: |
+          set -euo pipefail
+          python -m pip install twine
+          python -m twine check --strict dist/*
+
+  # 6. Publish via OIDC Trusted Publishing with PEP 740 attestations. The only
+  #    job with id-token: write; no API token anywhere.
+  publish:
+    name: Publish to PyPI (Trusted Publisher / OIDC)
+    needs: [verify-version, build, test-wheel, test-sdist, twine-check]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/nmtc-screener/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+        with:
+          attestations: true

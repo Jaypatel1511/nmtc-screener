@@ -1,38 +1,57 @@
 name: CI
 
+# Install + test on every push and PR to main. This workflow NEVER publishes and
+# NEVER requests id-token; the release path lives entirely in release.yml.
+
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+permissions:
+  contents: read
 
 jobs:
   test:
-    # Runner pinned, not `ubuntu-latest`: actions/python-versions ships NO Python
-    # 3.9 build for ubuntu-26.04, and the `ubuntu-latest` label moves to Ubuntu 26
-    # on 2026-10-19. Remove this pin once this repo's Python floor rises above 3.9
-    # and every version in every matrix here has an ubuntu-26.04 build.
+    name: test (py${{ matrix.python-version }}, nmtc-calc ${{ matrix.nmtc-calc }})
+    # Pinned, not `ubuntu-latest`: actions/python-versions ships no Python 3.9
+    # build for ubuntu-26.04. Remove the pin once requires-python rises above 3.9.
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11"]
-
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        # floor  = exactly the version pyproject's `nmtc-calc>=` names.
+        # latest = whatever PyPI resolves today: no upper cap, so this leg is
+        #          what catches the next nmtc-calc release that renames or
+        #          Optionals a field (tests/test_contract.py names it).
+        nmtc-calc: ["floor", "latest"]
     steps:
-    - uses: actions/checkout@v4.3.1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5.6.0
-      with:
-        python-version: ${{ matrix.python-version }}
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -e ".[dev]"
+      - name: Install
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.nmtc-calc }}" = "floor" ]; then
+            FLOOR="$(sed -n 's/.*"nmtc-calc>=\([0-9][0-9.]*\)".*/\1/p' pyproject.toml)"
+            if [ -z "${FLOOR}" ]; then
+              echo "::error::could not read the nmtc-calc>= floor from pyproject.toml"
+              exit 1
+            fi
+            python -m pip install -e . pytest "nmtc-calc==${FLOOR}"
+          else
+            python -m pip install -e . pytest --upgrade --upgrade-strategy eager
+          fi
+          python -m pip show nmtc-calc | sed -n '1,2p'
 
-    - name: Run tests
-      run: |
-        PYTHONPATH=. pytest tests/ -v
+      - name: Run tests
+        run: python -m pytest tests -v

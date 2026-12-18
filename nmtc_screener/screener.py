@@ -3,6 +3,8 @@ from typing import Optional
 
 from nmtccalc import NMTCDeal, transaction, credits, subsidy
 
+from nmtc_screener import _contract
+
 _DEFAULT_CREDIT_PRICE = 0.83
 _DEFAULT_LEVERAGE_LOAN_RATE = 0.055
 _DEFAULT_QLICI_A_RATE = 0.005
@@ -138,6 +140,33 @@ def score_deal(
     return score, likelihood, reasons
 
 
+def refused_reason(sub, field: str) -> str:
+    """nmtc-calc's own reason a SubsidyResult field is None.
+
+    nmtc-calc >= 0.3.0 sets a figure to None when an input it needs was not
+    supplied, and records why in ``refused``. None never means zero.
+    """
+    return sub.refused.get(field, f"REFUSED: nmtc-calc did not compute {field}")
+
+
+def _net_subsidy_sentence(sub) -> str:
+    if sub.net_subsidy is None:
+        return (
+            "Net subsidy: not computed. nmtc-calc says "
+            f"\"{refused_reason(sub, 'net_subsidy')}\". This screener does not assume "
+            "the B loan is forgiven: forgiveness is a negotiated exit term, not a given."
+        )
+    pct = (
+        f"{sub.net_subsidy_pct * 100:.1f}% of total cost"
+        if sub.net_subsidy_pct is not None
+        else refused_reason(sub, "net_subsidy_pct")
+    )
+    return (
+        f"Estimated net subsidy at unwind: ${sub.net_subsidy / 1e6:.2f}MM ({pct}), "
+        f"the forgiven B loan less the exit fee."
+    )
+
+
 def _generate_summary(
     project_name: str,
     location: str,
@@ -163,12 +192,10 @@ def _generate_summary(
         f"The capital stack is funded by ${tx.investor_equity / 1e6:.2f}MM in tax credit investor equity "
         f"and a ${tx.leverage_loan / 1e6:.2f}MM leverage loan, both flowing through the NMTC fund.",
         "",
-        f"The project receives an estimated net subsidy of ${sub.net_subsidy / 1e6:.2f}MM "
-        f"({sub.net_subsidy_pct * 100:.1f}% of total cost) — the B Loan is typically forgiven "
-        f"at the end of the compliance period, representing the real economic benefit to your project.",
+        _net_subsidy_sentence(sub),
         "",
-        f"Effective blended cost of capital: {sub.effective_cost_of_capital * 100:.2f}% — "
-        f"well below conventional market rates.",
+        f"Blended QLICI coupon: {sub.blended_qlici_coupon * 100:.2f}% — the principal-weighted "
+        f"average of the A- and B-loan rates, not a cost of capital (it ignores every fee).",
     ]
 
     if likelihood == "HIGH":
@@ -198,7 +225,12 @@ def run_screening(
     annual_revenue: float,
     lic_status: str,
 ) -> ScreeningResult:
-    """Run a full NMTC feasibility screening and return a ScreeningResult."""
+    """Run a full NMTC feasibility screening and return a ScreeningResult.
+
+    Raises NmtcCalcContractError, naming each missing or newly-Optional field,
+    if the installed nmtc-calc does not offer what this package reads.
+    """
+    _contract.require()
     score, likelihood, reasons = score_deal(
         project_type, lic_status, total_project_cost, annual_revenue
     )
