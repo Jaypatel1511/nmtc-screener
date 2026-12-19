@@ -1,8 +1,15 @@
 name: Release
 
-# Release / publish pipeline. Triggered ONLY by pushing a version tag (v*).
+# Release / publish pipeline. Publishes ONLY on a pushed version tag (v*).
 #   verify-version -> build -> test-wheel  -> twine-check -> publish
 #                           \-> test-sdist -/
+#
+# workflow_dispatch runs every job EXCEPT publish, so the pipeline can be
+# proven green on a branch before any tag exists. With no tag, verify-version
+# checks that pyproject.toml and __init__.py agree with EACH OTHER and hands
+# that version to the test jobs in place of the tag. publish is guarded on
+# event == push AND ref == refs/tags/v*, so a dispatch run never publishes,
+# not even one dispatched against a tag ref.
 #
 # Publishing is OIDC Trusted Publisher only (no API token). The PyPI Trusted
 # Publisher for nmtc-screener must be registered against workflow file
@@ -16,6 +23,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,9 +31,14 @@ permissions:
 jobs:
   # 1. Drift guard: pyproject.toml and nmtc_screener/__init__.py both carry the
   #    version; both must equal the tag. Parsed with tomllib and ast, not run.
+  #    On a run with no tag (workflow_dispatch from a branch) the two sources
+  #    must equal each other. Either way the agreed version is the job output
+  #    `version`, which the test jobs compare the installed package against.
   verify-version:
     name: Verify tag matches both version sources
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.guard.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,15 +49,17 @@ jobs:
           python-version: "3.12"
 
       - name: Compare tag to pyproject.toml and __init__.py
+        id: guard
         env:
+          REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           python - <<'PY'
           import ast, os, pathlib, sys, tomllib
 
-          tag = os.environ["TAG"]
-          expected = tag[1:] if tag.startswith("v") else tag
+          is_tag = os.environ["REF_TYPE"] == "tag"
+          tag = os.environ["TAG"] if is_tag else None
 
           with open("pyproject.toml", "rb") as fh:
               from_pyproject = tomllib.load(fh)["project"]["version"]
@@ -64,14 +79,24 @@ jobs:
               "pyproject.toml": from_pyproject,
               "nmtc_screener/__init__.py": from_dunder("nmtc_screener/__init__.py"),
           }
-          print(f"{'git tag':<28}: {tag}")
+          if is_tag:
+              expected = tag[1:] if tag.startswith("v") else tag
+              origin = f"tag '{tag}'"
+          else:
+              # No tag (workflow_dispatch from a branch): the sources must
+              # agree with each other; pyproject.toml is the reference.
+              expected = from_pyproject
+              origin = f"pyproject.toml (no tag; ref '{os.environ['TAG']}')"
+          print(f"{'git tag':<28}: {tag if is_tag else '(none: not a tag ref)'}")
           for source, version in found.items():
               print(f"{source:<28}: {version}")
           bad = {s: v for s, v in found.items() if v != expected}
           if bad:
               for s, v in bad.items():
-                  print(f"::error::{s} declares '{v}', expected '{expected}' (from tag '{tag}')")
+                  print(f"::error::{s} declares '{v}', expected '{expected}' (from {origin})")
               sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"version={expected}\n")
           print(f"Version guard passed: both sources agree at {expected}")
           PY
 
@@ -107,7 +132,7 @@ jobs:
   #    run the suite against it, from a directory that has no ./nmtc_screener.
   test-wheel:
     name: test wheel (py${{ matrix.python-version }})
-    needs: [build]
+    needs: [verify-version, build]
     # Pinned: no Python 3.9 build exists for ubuntu-26.04.
     runs-on: ubuntu-24.04
     strategy:
@@ -131,6 +156,8 @@ jobs:
 
       - name: Install the wheel into a fresh venv and test it
         shell: bash
+        env:
+          EXPECTED: ${{ needs.verify-version.outputs.version }}
         run: |
           set -euo pipefail
           python -m venv "${RUNNER_TEMP}/wheel-venv"
@@ -153,9 +180,8 @@ jobs:
           esac
 
           INSTALLED="$("${VPY}" -c 'import nmtc_screener; print(nmtc_screener.__version__)')"
-          EXPECTED="${GITHUB_REF_NAME#v}"
           echo "installed __version__ : ${INSTALLED}"
-          echo "expected (from tag)   : ${EXPECTED}"
+          echo "expected (verify-version): ${EXPECTED}"
           if [ "${INSTALLED}" != "${EXPECTED}" ]; then
             echo "::error::Installed wheel reports '${INSTALLED}', expected '${EXPECTED}'"
             exit 1
@@ -168,7 +194,7 @@ jobs:
   #    checkout here: nothing in this job may come from the repository.
   test-sdist:
     name: test sdist (py${{ matrix.python-version }})
-    needs: [build]
+    needs: [verify-version, build]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -188,9 +214,13 @@ jobs:
 
       - name: Unpack the sdist, install it, and run its own suite
         shell: bash
+        env:
+          EXPECTED: ${{ needs.verify-version.outputs.version }}
         run: |
           set -euo pipefail
-          SDIST="$(ls dist/*.tar.gz)"
+          # Absolute: this step cd's into ${TESTDIR} below, and a relative
+          # dist/ path is dead after that (the v0.1.1 run failed on exactly this).
+          SDIST="$(ls "${GITHUB_WORKSPACE}"/dist/*.tar.gz)"
           WORK="${RUNNER_TEMP}/sdist-work"
           mkdir -p "${WORK}"
           tar xzf "${SDIST}" -C "${WORK}"
@@ -203,6 +233,13 @@ jobs:
               exit 1
             fi
           done
+
+          SHIPPED="$(tar tzf "${SDIST}" | grep -c '/tests/test_.*\.py$' || true)"
+          echo "test modules in sdist: ${SHIPPED}"
+          if [ "${SHIPPED}" -lt 4 ]; then
+            echo "::error::sdist ships only ${SHIPPED} test modules; expected at least 4"
+            exit 1
+          fi
 
           python -m venv "${RUNNER_TEMP}/sdist-venv"
           VPY="${RUNNER_TEMP}/sdist-venv/bin/python"
@@ -221,19 +258,12 @@ jobs:
           esac
 
           INSTALLED="$("${VPY}" -c 'import nmtc_screener; print(nmtc_screener.__version__)')"
-          if [ "${INSTALLED}" != "${GITHUB_REF_NAME#v}" ]; then
-            echo "::error::Installed sdist reports '${INSTALLED}', expected '${GITHUB_REF_NAME#v}'"
+          if [ "${INSTALLED}" != "${EXPECTED}" ]; then
+            echo "::error::Installed sdist reports '${INSTALLED}', expected '${EXPECTED}'"
             exit 1
           fi
 
           "${VPY}" -m pytest tests --import-mode=importlib
-
-          SHIPPED="$(tar tzf "${SDIST}" | grep -c '/tests/test_.*\.py$' || true)"
-          echo "test modules in sdist: ${SHIPPED}"
-          if [ "${SHIPPED}" -lt 4 ]; then
-            echo "::error::sdist ships only ${SHIPPED} test modules; expected at least 4"
-            exit 1
-          fi
 
   # 5. Metadata gate on both artifacts.
   twine-check:
@@ -263,6 +293,8 @@ jobs:
   publish:
     name: Publish to PyPI (Trusted Publisher / OIDC)
     needs: [verify-version, build, test-wheel, test-sdist, twine-check]
+    # Never on workflow_dispatch, even one dispatched against a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment:
       name: pypi
